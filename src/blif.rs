@@ -550,13 +550,7 @@ pub fn read_blif(
             log.push(format!("[INFO CUT-0010] Master ({}) not found while stitching back instances.", gate.master));
             continue;
         }
-        let n = inst_ids.entry(gate.master.clone()).or_insert(0);
-        *n += 1;
-        let mut name = format!("{}_{call}_{n}", gate.master);
-        while d.inst_exists(&name) {
-            *n += 1;
-            name = format!("{}_{call}_{n}", gate.master);
-        }
+        let name = unique_inst_name(d, &gate.master, &call, &mut inst_ids);
         if !d.create_inst(&gate.master, &name).map_err(refused)? {
             return Err(BlifError::Error(format!("[ERROR CUT-0011] Could not create new instance of type {} with name {name}.", gate.master)));
         }
@@ -580,14 +574,8 @@ pub fn read_blif(
                 }
                 Some(k) => (connection[..k].to_string(), connection[k + 1..].to_string()),
             };
-            // The net is found or made before the terminal is checked.
-            let mut net = net_name.clone();
-            if !d.net_exists(&net) {
-                net = format!("or_{call}{net_name}");
-                if !d.net_exists(&net) && !d.create_net(&net).map_err(refused)? {
-                    return Err(refused(format!("net {net} could not be created")));
-                }
-            }
+            // The net is found or made only once the terminal is known (OpenROAD #12484; before,
+            // an unknown terminal left an orphan `or_<call>` net).
             if mterm.is_empty() {
                 log.push(format!(
                     "[INFO CUT-0013] Could not connect instance of cell type {} to {net_name} net due to unknown mterm in blif.",
@@ -596,8 +584,9 @@ pub fn read_blif(
                 continue;
             }
             if !d.iterm_exists(&name, &mterm) {
-                return Err(refused(format!("{} has no terminal {mterm}", gate.master)));
+                return Err(BlifError::Error(format!("[ERROR CUT-0051] Cell type {} has no pin {mterm} for net {net_name} in blif.", gate.master)));
             }
+            let net = find_or_create_net(d, &net_name, &call)?;
             d.connect(&name, &mterm, &net).map_err(refused)?;
         }
     }
@@ -1036,13 +1025,19 @@ mod tests {
         let mut log = Vec::new();
         read_blif(&mut d, &lib(), &[], &ConstCells::default(), 1, b".model m .inputs c .outputs q .gate AND2 A= Z=q .end", &mut log).unwrap();
         assert_eq!(log.last().unwrap(), "[INFO CUT-0012] Connection A= parsing failed for AND2 instance.");
-        // A bare net on a register master with no clock port: no terminal, but the net (`or_<call>`
-        // plus the empty name) is still made first.
+        // A bare net on a register master with no clock port: no terminal, so no net is made
+        // for it (OpenROAD #12484; before, `or_<call>` plus the empty name was made first).
         let mut d = D::default();
         let mut log = Vec::new();
         read_blif(&mut d, &lib(), &[], &ConstCells::default(), 1, b".model m .inputs c .outputs q .clock c .gate AND2 A=c Z=q .mlatch AND2 A=c c .end", &mut log).unwrap();
-        assert!(d.ops.contains(&"net or_1".to_string()), "{:?}", d.ops);
+        assert!(!d.ops.contains(&"net or_1".to_string()), "{:?}", d.ops);
         assert_eq!(log.last().unwrap(), "[INFO CUT-0013] Could not connect instance of cell type AND2 to  net due to unknown mterm in blif.");
         assert_eq!(read_blif(&mut d, &lib(), &[], &ConstCells::default(), 1, b".model", &mut log), Err(BlifError::Error("[ERROR CUT-0005] Blif parser failed. File doesn't follow blif spec.".into())));
+        // A terminal the master does not have is CUT-0051, before its net is made (OpenROAD
+        // #12484; it dereferenced a null terminal).
+        let mut d = D::default();
+        let r = read_blif(&mut d, &lib(), &[], &ConstCells::default(), 1, b".model m .inputs a .outputs y .gate AND2 A=a Q=nn Z=y .end", &mut log);
+        assert_eq!(r, Err(BlifError::Error("[ERROR CUT-0051] Cell type AND2 has no pin Q for net nn in blif.".into())));
+        assert!(!d.ops.contains(&"net or_1nn".to_string()), "{:?}", d.ops);
     }
 }
