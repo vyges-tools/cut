@@ -218,6 +218,8 @@ pub fn map_constant_cells(lib: &AbcLibrary, mut mio: GateLib) -> Result<(), Stri
 }
 
 /// `CreateInstances`: per node in object order, an instance of its gate's cell named `cut_<n>`.
+/// The gate names a cell of the Liberty library the gate library was built from, so the
+/// reference's CUT-0032 (no such Liberty cell) cannot arise here.
 pub fn create_instances(ntk: &Network, names: &mut UniqueName, d: &mut dyn CutDesign) -> Result<BTreeMap<usize, String>, String> {
     let mio = ntk.gate_lib();
     let mut out = BTreeMap::new();
@@ -226,12 +228,11 @@ pub fn create_instances(ntk: &Network, names: &mut UniqueName, d: &mut dyn CutDe
             continue;
         }
         let cell = ntk.obj_gate(o).and_then(|g| mio.gate_name(g)).unwrap_or_default();
-        if !d.master_exists(&cell) {
-            return Err(format!("[ERROR CUT-0032] Could not find cell name {cell}, please report this internal error"));
-        }
         let name = names.get("cut_");
-        if !d.create_inst(&cell, &name)? {
-            return Err(format!("resynth: instance {name} already exists"));
+        // `makeInstance` is null for a cell without a database master or a name that cannot be
+        // made: CUT-0055 (OpenROAD #12484, in the b6cfa691 pin; it dereferenced the null).
+        if !d.master_exists(&cell) || !d.create_inst(&cell, &name)? {
+            return Err(format!("[ERROR CUT-0055] Could not create instance of cell {cell}."));
         }
         out.insert(o, name);
     }
@@ -404,6 +405,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Rule (`StaNetlistInserter::CreateInstances`, OpenROAD #12484): a node whose cell has no
+    /// database master is CUT-0055, named by the cell, the unique name already drawn.
+    #[test]
+    fn a_node_whose_cell_has_no_master_is_cut_0055() {
+        let abc = Abc::start().unwrap();
+        let mut lib = CellLib::new(&abc, "tiny", "tiny.lib", 1.0, 15, 12, -1.0).unwrap();
+        lib.add_cell("INV", 1.0, Some(0.5)).unwrap();
+        lib.add_input_pin("A", 1.0, 1.0).unwrap();
+        lib.add_output_pin("Y", Some(50.0), None, "!A").unwrap();
+        lib.add_timing("A", Sense::NegativeUnate).unwrap();
+        for s in [Surface::CellRise, Surface::CellFall, Surface::RiseTransition, Surface::FallTransition] {
+            lib.add_surface(s, &[5.0, 50.0], &[1.0, 10.0], &[10.0, 20.0, 15.0, 25.0]).unwrap();
+        }
+        lib.finish().unwrap();
+        let mio = lib.derive_genlib().unwrap();
+        let inv = (0..mio.gate_count()).find(|&g| mio.gate_name(g).as_deref() == Some("INV")).unwrap();
+        let mut ntk = Network::mapped_netlist(&abc, mio).unwrap();
+        ntk.create_node(inv).unwrap();
+        let mut d = D::default();
+        let mut names = UniqueName { counter: 4 };
+        assert_eq!(create_instances(&ntk, &mut names, &mut d), Err("[ERROR CUT-0055] Could not create instance of cell INV.".to_string()));
+        assert_eq!(names.counter, 5);
+        drop(ntk);
+        mio.free();
     }
 
     // `CreateNets` on insertion: a boundary net keeps its name (found by it), every other net is
