@@ -323,7 +323,8 @@ mod tests {
         }
 
         /// `(instance, master, [(terminal, net)])`, in the netlist's order.
-        pub const INSTS: &[(&str, &str, &[(&str, &str)])] = &[
+        type Inst = (&'static str, &'static str, &'static [(&'static str, &'static str)]);
+        pub const INSTS: &[Inst] = &[
             ("clock_gate", "AND2_X1", &[("A1", "clk"), ("A2", "enable"), ("ZN", "gated_clk")]),
             ("clock_gate2", "AND2_X1", &[("A1", "gated_clk"), ("A2", "enable2"), ("ZN", "gated_clk2")]),
             ("gated_clk2_buf", "BUF_X1", &[("A", "gated_clk2"), ("Z", "gclk2")]),
@@ -436,7 +437,7 @@ mod tests {
         /// input it drives are constant (not searched from or to).
         pub fn facts() -> Facts {
             let mut f = Facts::default();
-            let mut add = |f: &mut Facts, pin: String, inst: Option<&str>| {
+            let add = |f: &mut Facts, pin: String, inst: Option<&str>| {
                 let constant = pin == "const0_gate/Z" || pin == "or_gate/A2";
                 f.pin.push(pin);
                 f.inst.push(inst.map(str::to_string));
