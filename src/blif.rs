@@ -528,31 +528,22 @@ pub fn read_blif(
                 log.push(format!("[INFO CUT-0009] Const driver {} doesn't have any connected nets.", gate.master));
                 continue;
             };
-            let const_net_name = &first[first.find('=').map_or(0, |k| k + 1)..];
-            let mut net = const_net_name.to_string();
-            if !d.net_exists(&net) {
-                net = format!("or_{call}{const_net_name}");
-                if !d.create_net(&net).map_err(refused)? {
-                    return Err(refused(format!("net {net} could not be created")));
-                }
+            let net_name = &first[first.find('=').map_or(0, |k| k + 1)..];
+            let is_const0 = gate.master == "_const0_";
+            let (cell, port) = if is_const0 { (&consts.const0_cell, &consts.const0_port) } else { (&consts.const1_cell, &consts.const1_port) };
+            if !d.master_exists(cell) {
+                let (level, opt) = if is_const0 { ("low", "lo") } else { ("high", "hi") };
+                return Err(BlifError::Error(format!("[ERROR CUT-0052] No tie-{level} cell found for constant net {net_name}. Specify one with -tie{opt}_port.")));
             }
-            let (cell, port) = if gate.master == "_const0_" { (&consts.const0_cell, &consts.const0_port) } else { (&consts.const1_cell, &consts.const1_port) };
-            let n = inst_ids.entry(cell.clone()).or_insert(0);
-            *n += 1;
-            let mut name = format!("{cell}_{call}{n}");
-            if d.master_exists(cell) {
-                while d.inst_exists(&name) {
-                    *n += 1;
-                    name = format!("{cell}_{call}{n}");
-                }
-                if !d.create_inst(cell, &name).map_err(refused)? {
-                    return Err(refused(format!("tie cell {name} could not be created")));
-                }
-                if !d.iterm_exists(&name, port) {
-                    return Err(refused(format!("tie cell {cell} has no port {port}")));
-                }
-                d.connect(&name, port, &net).map_err(refused)?;
+            let name = unique_inst_name(d, cell, &call, &mut inst_ids);
+            if !d.create_inst(cell, &name).map_err(refused)? {
+                return Err(BlifError::Error(format!("[ERROR CUT-0054] Could not create tie cell instance {name} of type {cell}.")));
             }
+            if !d.iterm_exists(&name, port) {
+                return Err(BlifError::Error(format!("[ERROR CUT-0053] Tie cell {cell} has no pin {port}.")));
+            }
+            let net = find_or_create_net(d, net_name, &call)?;
+            d.connect(&name, port, &net).map_err(refused)?;
             continue;
         }
         if !master_found {
@@ -611,6 +602,30 @@ pub fn read_blif(
         }
     }
     Ok(())
+}
+
+/// `uniqueInstName`: `<master>_<call>_<n>`, the master's counter advanced until the name is free.
+fn unique_inst_name(d: &dyn BlifDesign, master: &str, call: &str, inst_ids: &mut BTreeMap<String, i64>) -> String {
+    let n = inst_ids.entry(master.to_string()).or_insert(0);
+    loop {
+        *n += 1;
+        let name = format!("{master}_{call}_{n}");
+        if !d.inst_exists(&name) {
+            return name;
+        }
+    }
+}
+
+/// `findOrCreateNet`: the net of that name, else `or_<call><name>`, found or made.
+fn find_or_create_net(d: &mut dyn BlifDesign, net_name: &str, call: &str) -> Result<String, BlifError> {
+    if d.net_exists(net_name) {
+        return Ok(net_name.to_string());
+    }
+    let net = format!("or_{call}{net_name}");
+    if !d.net_exists(&net) && !d.create_net(&net).map_err(refused)? {
+        return Err(refused(format!("net {net} could not be created")));
+    }
+    Ok(net)
 }
 
 #[cfg(test)]
@@ -956,7 +971,8 @@ mod tests {
     fn the_reader_destroys_in_id_order_then_creates_named_by_master_and_call() {
         // Rules (readBlif): each instance disconnected and destroyed (a net left with nothing
         // destroyed); then `<master>_<call>_<n>`; a missing net is made as `or_<call><net>`; a
-        // constant is a tie cell `<cell>_<call><n>` (no separator); an unknown master is logged.
+        // constant is a tie cell named as a gate is, `<cell>_<call>_<n>`, its net found or made
+        // AFTER the instance (OpenROAD #12484); an unknown master is logged.
         let mut d = D::default()
             .inst("b", "AND2", 4, &[("A", "x"), ("Z", "mid")])
             .inst("a", "AND2", 2, &[("A", "mid"), ("Z", "y")])
@@ -970,7 +986,7 @@ mod tests {
             d.ops,
             vec![
                 "destroy a", "destroy net mid", "destroy b",
-                "net or_3k", "inst TIE0_31 TIE0", "connect TIE0_31/Z or_3k",
+                "inst TIE0_3_1 TIE0", "net or_3k", "connect TIE0_3_1/Z or_3k",
                 "inst AND2_3_1 AND2", "connect AND2_3_1/A x", "connect AND2_3_1/B or_3k", "connect AND2_3_1/Z y",
                 "inst AND2_3_2 AND2", "connect AND2_3_2/A x", "net or_3new", "connect AND2_3_2/Z or_3new",
             ]
@@ -984,6 +1000,27 @@ mod tests {
                 "[INFO CUT-0010] Master (NOPE) not found while stitching back instances.",
             ]
         );
+    }
+
+    #[test]
+    fn a_constant_with_no_tie_cell_or_tie_pin_is_an_error() {
+        // Rules (insertTieCell, OpenROAD #12484; upstream rmp `blif_reader_no_tie`): a blif
+        // constant whose tie master is not in the database is CUT-0052 (it was skipped, leaving
+        // the constant net undriven), and nothing is made for it, not even its net; a tie master
+        // without the recorded port is CUT-0053.
+        let blif = b"# Consecutive comment lines must all be stripped.\n# A constant without a tie cell is an error.\n.model tmp_circuit\n.inputs n1 n3\n.outputs n17\n\n\n.gate _const0_ z=lonet\n.gate AND2 A=n1 B=lonet Z=t1\n.end\n";
+        let mut d = D::default().inst("i1", "AND2", 1, &[("A", "x")]);
+        let mut log = Vec::new();
+        let r = read_blif(&mut d, &lib(), &names(&["i1"]), &ConstCells::default(), 1, blif, &mut log);
+        assert_eq!(r, Err(BlifError::Error("[ERROR CUT-0052] No tie-low cell found for constant net lonet. Specify one with -tielo_port.".into())));
+        assert_eq!(d.ops, vec!["destroy net x", "destroy i1"]);
+        assert_eq!(log[1], "[INFO CUT-0007] Found 2 inputs, 1 outputs, 0 clocks, 2 combinational gates, 0 registers after parsing the blif file.");
+        let c = ConstCells { const1_cell: "TIE1".into(), const1_port: "HI".into(), ..Default::default() };
+        let mut d = D::default();
+        let r = read_blif(&mut d, &lib(), &[], &c, 1, b".model m .inputs a .outputs y .gate _const1_ z=k .gate AND2 A=a B=k Z=y .end", &mut log);
+        assert_eq!(r, Err(BlifError::Error("[ERROR CUT-0053] Tie cell TIE1 has no pin HI.".into())));
+        let r = read_blif(&mut D::default(), &lib(), &[], &ConstCells::default(), 1, b".model m .inputs a .outputs y .gate _const1_ z=k .gate AND2 A=a B=k Z=y .end", &mut log);
+        assert_eq!(r, Err(BlifError::Error("[ERROR CUT-0052] No tie-high cell found for constant net k. Specify one with -tiehi_port.".into())));
     }
 
     #[test]
