@@ -3,7 +3,8 @@
 //! end points to registers, ports and unsupported cells.
 //!
 //! [`build_logic_cut`] is `BuildLogicCut`'s sequence: [`get_cut_vertices`],
-//! [`add_missing_vertices`], [`get_primary_inputs`], [`get_primary_outputs`],
+//! [`add_missing_vertices`], [`filter_vertices_on_endpoint_cells`], [`get_primary_inputs`],
+//! [`get_primary_outputs`],
 //! [`get_cut_instances`], [`filter_undriven_outputs`], then the boundary pins' nets. Every result
 //! the reference keeps in a hashed or pointer-ordered set is a SET here: its consumers sort it by id
 //! before anything depends on its order.
@@ -108,9 +109,10 @@ impl LogicCut {
 pub fn build_logic_cut(view: &View, endpoints: &[usize], lib: &AbcLibrary) -> Result<LogicCut, String> {
     let cut_vertices = get_cut_vertices(view, endpoints, lib);
     let cut_vertices = add_missing_vertices(view, endpoints, &cut_vertices, lib)?;
+    let cut_vertices = filter_vertices_on_endpoint_cells(view, endpoints, &cut_vertices);
     let primary_inputs = get_primary_inputs(view, endpoints, &cut_vertices);
     let primary_outputs = get_primary_outputs(view, endpoints, &cut_vertices);
-    let instances = get_cut_instances(view, endpoints, &cut_vertices);
+    let instances = get_cut_instances(view, &cut_vertices);
     let filtered = filter_undriven_outputs(view, &primary_outputs, &instances);
     Ok(LogicCut { primary_inputs: convert_io_pins_to_nets(view, &primary_inputs)?, primary_outputs: convert_io_pins_to_nets(view, &filtered)?, instances })
 }
@@ -193,6 +195,17 @@ pub fn is_constant_port(lib: &AbcLibrary, cell: &str, port: &str) -> bool {
     lib.is_const1_port(cell, port) || lib.is_const0_port(cell, port)
 }
 
+/// `FilterVerticesOnEndpointCells` (OpenROAD #12123): every vertex whose instance is the instance of
+/// an end point leaves the cut, the end points themselves included. An end point on a
+/// combinational cell (a clock-gating enable, a data-check pin) thereby keeps its whole cell out of
+/// the cut, and the nets around that cell become the cut's boundary. A port's instance is the top
+/// instance (`dbNetwork::instance` of a port), so an end point on a port takes every port vertex
+/// with it; `None` stands for the top instance here.
+pub fn filter_vertices_on_endpoint_cells(view: &View, endpoints: &[usize], cut: &BTreeSet<usize>) -> BTreeSet<usize> {
+    let endpoint_instances: BTreeSet<Option<&str>> = endpoints.iter().map(|&v| view.f.inst[v].as_deref()).collect();
+    cut.iter().copied().filter(|&v| !endpoint_instances.contains(&view.f.inst[v].as_deref())).collect()
+}
+
 /// `GetPrimaryInputs`: each non-end-point cut vertex on a net with drivers, none of them in the
 /// cut.
 pub fn get_primary_inputs(view: &View, endpoints: &[usize], cut: &BTreeSet<usize>) -> BTreeSet<usize> {
@@ -229,15 +242,11 @@ pub fn get_primary_outputs(view: &View, endpoints: &[usize], cut: &BTreeSet<usiz
     out
 }
 
-/// `GetCutInstances`: the instances of the cut's vertices, less the end points' instances.
-pub fn get_cut_instances(view: &View, endpoints: &[usize], cut: &BTreeSet<usize>) -> BTreeSet<String> {
-    let mut out: BTreeSet<String> = cut.iter().filter_map(|&v| view.f.inst[v].clone()).collect();
-    for &v in endpoints {
-        if let Some(i) = &view.f.inst[v] {
-            out.remove(i);
-        }
-    }
-    out
+/// `GetCutInstances`: the instances of the cut's vertices. The end points' instances are no longer
+/// removed here (OpenROAD #12123): [`filter_vertices_on_endpoint_cells`] has already taken their
+/// vertices out of the cut.
+pub fn get_cut_instances(view: &View, cut: &BTreeSet<usize>) -> BTreeSet<String> {
+    cut.iter().filter_map(|&v| view.f.inst[v].clone()).collect()
 }
 
 /// `FilterUndrivenOutputs`: the primary outputs whose net an output terminal of a cut instance
@@ -276,5 +285,249 @@ mod tests {
         assert!(is_constant_port(&t, "TIEHL", "HI") && is_constant_port(&t, "TIEHL", "LO"));
         assert!(is_constant_port(&t, "TIELL", "L1") && !is_constant_port(&t, "TIELL", "L2"));
         assert!(!is_constant_port(&t, "INV", "Y"));
+    }
+
+    /// The upstream TestAbc design `combinational_endpoint.v` (OpenROAD #12123), as the timer
+    /// hands it to the cut: instances, masters, nets and ports, and the graph's vertices and edges.
+    mod endpoint_design {
+        use super::super::*;
+        use crate::blif::{BlifDesign, ITerm};
+        use crate::design::CutDesign;
+
+        pub const LIB: &str = r#"library (ce) {
+            time_unit : "1ns" ; capacitive_load_unit (1, ff) ; leakage_power_unit : "1nW" ;
+            lu_table_template (t) { variable_1 : input_net_transition ; variable_2 : total_output_net_capacitance ; index_1 ("0.01, 0.1") ; index_2 ("1, 10") ; }
+            cell (AND2_X1) { area : 1.0 ;
+                pin (A1) { direction : input ; capacitance : 1.0 ; } pin (A2) { direction : input ; capacitance : 1.0 ; }
+                pin (ZN) { direction : output ; function : "(A1 & A2)" ; ARCS_A1 ARCS_A2 } }
+            cell (OR2_X1) { area : 1.0 ;
+                pin (A1) { direction : input ; capacitance : 1.0 ; } pin (A2) { direction : input ; capacitance : 1.0 ; }
+                pin (ZN) { direction : output ; function : "(A1 | A2)" ; ARCS_A1 ARCS_A2 } }
+            cell (BUF_X1) { area : 1.0 ;
+                pin (A) { direction : input ; capacitance : 1.0 ; }
+                pin (Z) { direction : output ; function : "A" ; ARCS_A } }
+            cell (LOGIC0_X1) { area : 1.0 ; pin (Z) { direction : output ; function : "0" ; } }
+            cell (DFF_X1) { area : 4.0 ; ff (IQ, IQN) { clocked_on : "CK" ; next_state : "D" ; }
+                pin (CK) { direction : input ; clock : true ; capacitance : 1.0 ; }
+                pin (D) { direction : input ; capacitance : 1.0 ; }
+                pin (Q) { direction : output ; function : "IQ" ; } pin (QN) { direction : output ; function : "IQN" ; } }
+            }"#;
+
+        fn arcs(pin: &str) -> String {
+            let t = r#"index_1 ("0.01, 0.1") ; index_2 ("1, 10") ; values ("0.01, 0.02", "0.015, 0.025") ;"#;
+            format!("timing () {{ related_pin : \"{pin}\" ; timing_sense : positive_unate ; cell_rise (t) {{ {t} }} cell_fall (t) {{ {t} }} rise_transition (t) {{ {t} }} fall_transition (t) {{ {t} }} }}")
+        }
+
+        pub fn liberty() -> String {
+            LIB.replace("ARCS_A1", &arcs("A1")).replace("ARCS_A2", &arcs("A2")).replace("ARCS_A", &arcs("A"))
+        }
+
+        /// `(instance, master, [(terminal, net)])`, in the netlist's order.
+        pub const INSTS: &[(&str, &str, &[(&str, &str)])] = &[
+            ("clock_gate", "AND2_X1", &[("A1", "clk"), ("A2", "enable"), ("ZN", "gated_clk")]),
+            ("clock_gate2", "AND2_X1", &[("A1", "gated_clk"), ("A2", "enable2"), ("ZN", "gated_clk2")]),
+            ("gated_clk2_buf", "BUF_X1", &[("A", "gated_clk2"), ("Z", "gclk2")]),
+            ("flop", "DFF_X1", &[("CK", "gated_clk"), ("D", "d"), ("Q", "q"), ("QN", "")]),
+            ("clock_gate3", "AND2_X1", &[("A1", "clk2"), ("A2", "enable3"), ("ZN", "gated_clk3")]),
+            ("gated_clk3_buf", "BUF_X1", &[("A", "gated_clk3"), ("Z", "gclk3")]),
+            ("clock_gate4", "AND2_X1", &[("A1", "gated_clk3"), ("A2", "enable4"), ("ZN", "gated_clk4")]),
+            ("flop2", "DFF_X1", &[("CK", "gated_clk4"), ("D", "d"), ("Q", "q2"), ("QN", "")]),
+            ("and_gate", "AND2_X1", &[("A1", "d"), ("A2", "d2"), ("ZN", "w")]),
+            ("const0_gate", "LOGIC0_X1", &[("Z", "const0")]),
+            ("or_gate", "OR2_X1", &[("A1", "w"), ("A2", "const0"), ("ZN", "w2")]),
+            ("flop3", "DFF_X1", &[("CK", "clk"), ("D", "w2"), ("Q", "q3"), ("QN", "")]),
+            ("or_gate2", "OR2_X1", &[("A1", "d"), ("A2", "d2"), ("ZN", "w3")]),
+            ("or_gate2_buf", "BUF_X1", &[("A", "w3"), ("Z", "w4")]),
+            ("flop4", "DFF_X1", &[("CK", "clk"), ("D", "w4"), ("Q", "q4"), ("QN", "")]),
+        ];
+
+        /// `(port, direction)`; each port is on the net of its own name.
+        pub const PORTS: &[(&str, &str)] = &[
+            ("clk", "INPUT"), ("clk2", "INPUT"), ("enable", "INPUT"), ("enable2", "INPUT"), ("enable3", "INPUT"), ("enable4", "INPUT"),
+            ("d", "INPUT"), ("d2", "INPUT"), ("q", "OUTPUT"), ("q2", "OUTPUT"), ("q3", "OUTPUT"), ("q4", "OUTPUT"), ("gclk2", "OUTPUT"), ("gclk3", "OUTPUT"),
+        ];
+
+        fn is_output(term: &str) -> bool {
+            matches!(term, "ZN" | "Z" | "Q" | "QN")
+        }
+
+        pub struct D;
+
+        impl BlifDesign for D {
+            fn inst_id(&self, inst: &str) -> u32 {
+                INSTS.iter().position(|i| i.0 == inst).unwrap() as u32 + 1
+            }
+            fn inst_master(&self, inst: &str) -> String {
+                INSTS.iter().find(|i| i.0 == inst).map(|i| i.1.to_string()).unwrap_or_default()
+            }
+            fn inst_iterms(&self, inst: &str) -> Vec<ITerm> {
+                let Some(i) = INSTS.iter().find(|i| i.0 == inst) else { return Vec::new() };
+                i.2.iter()
+                    .map(|(t, n)| ITerm {
+                        mterm: t.to_string(),
+                        sig_type: if *t == "CK" { "CLOCK" } else { "SIGNAL" }.into(),
+                        io_type: if is_output(t) { "OUTPUT" } else { "INPUT" }.into(),
+                        net: (!n.is_empty()).then(|| n.to_string()),
+                    })
+                    .collect()
+            }
+            fn net_iterms(&self, net: &str) -> Vec<(String, String)> {
+                INSTS.iter().flat_map(|(i, _, c)| c.iter().filter(|(_, n)| *n == net).map(move |(t, _)| (i.to_string(), t.to_string()))).collect()
+            }
+            fn net_bterms(&self, net: &str) -> Vec<(String, String)> {
+                PORTS.iter().filter(|(p, _)| *p == net).map(|(p, d)| (p.to_string(), d.to_string())).collect()
+            }
+            fn master_exists(&self, _: &str) -> bool {
+                true
+            }
+            fn master_mterms(&self, _: &str) -> Vec<String> {
+                Vec::new()
+            }
+            fn net_exists(&self, _: &str) -> bool {
+                true
+            }
+            fn inst_exists(&self, inst: &str) -> bool {
+                INSTS.iter().any(|i| i.0 == inst)
+            }
+            fn iterm_exists(&self, _: &str, _: &str) -> bool {
+                true
+            }
+            fn disconnect(&mut self, _: &str, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn destroy_net(&mut self, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn destroy_inst(&mut self, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn create_net(&mut self, _: &str) -> Result<bool, String> {
+                unreachable!()
+            }
+            fn create_inst(&mut self, _: &str, _: &str) -> Result<bool, String> {
+                unreachable!()
+            }
+            fn connect(&mut self, _: &str, _: &str, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+
+        impl CutDesign for D {
+            fn net_id(&self, _: &str) -> u32 {
+                0
+            }
+            fn bterm_net(&self, bterm: &str) -> Option<String> {
+                Some(bterm.to_string())
+            }
+            fn inst_dont_touch(&self, _: &str) -> bool {
+                false
+            }
+            fn net_dont_touch(&self, _: &str) -> bool {
+                false
+            }
+            fn new_net_name(&mut self, _: &str) -> Result<String, String> {
+                unreachable!()
+            }
+        }
+
+        /// The timer's graph: a vertex per terminal and per port; wire edges from each net's
+        /// drivers to its loads and the combinational cell arcs, all crossed by the search; a
+        /// register's clock-to-Q arcs and setup checks, not crossed. The tie output and the OR
+        /// input it drives are constant (not searched from or to).
+        pub fn facts() -> Facts {
+            let mut f = Facts::default();
+            let mut add = |f: &mut Facts, pin: String, inst: Option<&str>| {
+                let constant = pin == "const0_gate/Z" || pin == "or_gate/A2";
+                f.pin.push(pin);
+                f.inst.push(inst.map(str::to_string));
+                f.from_ok.push(!constant);
+                f.to_ok.push(!constant);
+            };
+            for (i, _, c) in INSTS {
+                for (t, _) in c.iter() {
+                    add(&mut f, format!("{i}/{t}"), Some(i));
+                }
+            }
+            for (p, _) in PORTS {
+                add(&mut f, p.to_string(), None);
+            }
+            let v = |f: &Facts, p: &str| f.pin.iter().position(|q| q == p).unwrap();
+            let mut edges: Vec<(usize, usize, bool)> = Vec::new();
+            for (i, m, c) in INSTS {
+                let pin = |t: &str| format!("{i}/{t}");
+                if *m == "DFF_X1" {
+                    edges.push((v(&f, &pin("CK")), v(&f, &pin("Q")), false));
+                    edges.push((v(&f, &pin("CK")), v(&f, &pin("QN")), false));
+                    edges.push((v(&f, &pin("CK")), v(&f, &pin("D")), false));
+                    continue;
+                }
+                let out = c.iter().find(|(t, _)| is_output(t)).unwrap().0;
+                for (t, _) in c.iter().filter(|(t, _)| !is_output(t)) {
+                    edges.push((v(&f, &pin(t)), v(&f, &pin(out)), true));
+                }
+            }
+            let nets: std::collections::BTreeSet<&str> = INSTS.iter().flat_map(|i| i.2.iter().map(|c| c.1)).filter(|n| !n.is_empty()).collect();
+            for net in nets {
+                let mut drivers = Vec::new();
+                let mut loads = Vec::new();
+                for (i, _, c) in INSTS {
+                    for (t, n) in c.iter() {
+                        if *n == net {
+                            let p = v(&f, &format!("{i}/{t}"));
+                            if is_output(t) { drivers.push(p) } else { loads.push(p) }
+                        }
+                    }
+                }
+                for (p, d) in PORTS.iter().filter(|(p, _)| *p == net) {
+                    if *d == "INPUT" { drivers.push(v(&f, p)) } else { loads.push(v(&f, p)) }
+                }
+                for &a in &drivers {
+                    for &b in &loads {
+                        edges.push((a, b, true));
+                    }
+                }
+            }
+            f.in_edges = vec![Vec::new(); f.pin.len()];
+            f.out_edges = vec![Vec::new(); f.pin.len()];
+            for (e, &(a, b, _)) in edges.iter().enumerate() {
+                f.out_edges[a].push(e);
+                f.in_edges[b].push(e);
+            }
+            f.edges = edges;
+            f
+        }
+
+        /// The timer's end points: the clock-gating enables (A2 of each AND whose A1 is a
+        /// clock), the two data-check pins, the register data pins, the unloaded QN pins and the
+        /// output ports.
+        pub const ENDPOINTS: &[&str] = &[
+            "clock_gate/A2", "clock_gate2/A2", "clock_gate3/A2", "clock_gate4/A2", "or_gate/A1", "or_gate2/A1",
+            "flop/D", "flop2/D", "flop3/D", "flop4/D", "flop/QN", "flop2/QN", "flop3/QN", "flop4/QN",
+            "q", "q2", "q3", "q4", "gclk2", "gclk3",
+        ];
+    }
+
+    /// Rule (`FilterVerticesOnEndpointCells`, OpenROAD #12123, upstream TestAbc
+    /// `ExtractsCutWithCombinationalEndpointCorrectly`): after the missing vertices are added,
+    /// every vertex on an end point's cell leaves the cut, so a clock gate or a data-check cell
+    /// stays out of the cut WITH its pins: the nets it drives into the cut become primary inputs
+    /// (gated_clk2, gated_clk3, w3) and the nets the cut drives into it primary outputs (w,
+    /// const0). Before, the end-point cells' vertices stayed in the cut (only their instances were
+    /// dropped), so their inputs (clk, enable…) were the boundary instead.
+    #[test]
+    fn end_point_cells_and_their_pins_stay_out_of_the_cut() {
+        use endpoint_design::*;
+        let l = crate::abc_library::test_lib::lib(&liberty());
+        let abc = Abc::start().unwrap();
+        let lib = crate::abc_library::build(&abc, &l, "ce.lib", &[crate::abc_library::CornerLib { index: 0, lib: &l }], &|_, _| false, &mut |_| {}).unwrap();
+        let f = facts();
+        let d = D;
+        let view = View::new(&f, &d);
+        let ends: Vec<usize> = ENDPOINTS.iter().map(|p| view.vertex(p).unwrap()).collect();
+        let cut = build_logic_cut(&view, &ends, &lib).unwrap();
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<String>>();
+        assert_eq!(cut.instances, set(&["gated_clk2_buf", "gated_clk3_buf", "and_gate", "const0_gate", "or_gate2_buf"]));
+        assert_eq!(cut.primary_inputs, set(&["gated_clk2", "gated_clk3", "d", "d2", "w3"]));
+        assert_eq!(cut.primary_outputs, set(&["gclk2", "gclk3", "w", "const0", "w4"]));
     }
 }
