@@ -35,8 +35,10 @@ jobs:
         run: |
           set -eu
           for r in sta abc-lib; do
-            git clone -q --depth 1 --branch main "https://github.com/vyges-tools/$r" "vyges-tools-$r"
-            echo "vyges-tools-$r @ main $(git -C vyges-tools-$r rev-parse --short HEAD)"
+            # repin branch for the repinned siblings; back to main at the merge
+            ref=main; [ "$r" = sta ] && ref=repin-b6cfa691
+            git clone -q --depth 1 --branch "$ref" "https://github.com/vyges-tools/$r" "vyges-tools-$r"
+            echo "vyges-tools-$r @ $ref $(git -C vyges-tools-$r rev-parse --short HEAD)"
           done
       - name: Prebuilt archives
         env:

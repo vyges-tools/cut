@@ -10,7 +10,7 @@ repository = "https://github.com/vyges-tools/cut"
 
 [dependencies]
 # Liberty: cell functions, pins and timing tables for the ABC library.
-vyges-sta = { git = "https://github.com/vyges-tools/sta.git", branch = "main" }
+vyges-sta = { git = "https://github.com/vyges-tools/sta.git", branch = "repin-b6cfa691" }
 # ABC, in process: the library handed to it and the networks read back.
 vyges-abc-lib = { git = "https://github.com/vyges-tools/abc-lib", branch = "main" }
 
