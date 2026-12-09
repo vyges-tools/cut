@@ -310,19 +310,18 @@ pub fn write_blif_timed(d: &dyn BlifDesign, lib: &Library, insts: &[String], con
     Ok(Written { text: f, instances: inst_index })
 }
 
-/// `preprocessString`: a line starting with `#` is removed. ⚠️ After a removal the scan resumes
-/// from the removed line's END as it stood, so the line that followed it is not examined: of two
-/// comment lines in a row, the second stays. The last line, with no line break after it, is never
-/// examined.
+/// `preprocessString`: every line starting with `#` is removed, a run of comment lines and a last
+/// comment line with no line break after it included (OpenROAD #12484, in the b6cfa691 pin;
+/// before, the scan skipped the line after a removed one and never examined the last line).
 pub fn preprocess_string(s: &mut Vec<u8>) {
-    let mut old: isize = -1;
-    loop {
-        let start = (old + 1) as usize;
-        let Some(ind) = (start < s.len()).then(|| s[start..].iter().position(|&c| c == b'\n').map(|k| start + k)).flatten() else { break };
-        if s[start] == b'#' {
-            s.drain(start..=ind);
+    let mut line_start = 0;
+    while line_start < s.len() {
+        let line_end = s[line_start..].iter().position(|&c| c == b'\n').map_or(s.len(), |k| line_start + k + 1);
+        if s[line_start] == b'#' {
+            s.drain(line_start..line_end);
+        } else {
+            line_start = line_end;
         }
-        old = ind as isize;
     }
 }
 
@@ -619,11 +618,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn of_two_comment_lines_in_a_row_the_second_stays() {
-        // Rule (preprocessString): after erasing a line the scan resumes past where it ended.
-        let mut s = b"#a\n#b\nc\n#d\ne\n#f".to_vec();
+    fn every_comment_line_goes_runs_and_the_last_unterminated_line_included() {
+        // Rule (preprocessString, OpenROAD #12484): each line starting with `#` is erased, the
+        // scan staying at the erased line's start; a last line with no break is examined too. A
+        // `#` inside a line is not a comment.
+        let mut s = b"#a\n#b\nc\n#d\ne # x\n\n#f".to_vec();
         preprocess_string(&mut s);
-        assert_eq!(String::from_utf8(s).unwrap(), "#b\nc\ne\n#f");
+        assert_eq!(String::from_utf8(s).unwrap(), "c\ne # x\n\n");
     }
 
     fn gates(p: &Parsed) -> Vec<(GateType, &str, Vec<&str>)> {
